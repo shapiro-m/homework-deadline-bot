@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: homework-deadline-bot
+    env: python
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: TELEGRAM_TOKEN
+        sync: false
+    autoDeploy: true
