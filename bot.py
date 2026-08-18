@@ -721,7 +721,7 @@ def find_homework_by_id(hw_id):
             return hw
     return None
 
-def main():
+async def main():
     # Загрузка данных
     load_data()
     
@@ -765,7 +765,24 @@ def main():
     scheduler.start()
     
     logger.info("Бот запущен!")
-    app.run_polling()
+    
+    # Запускаем бота
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling()
+    
+    # Держим бота запущенным
+    try:
+        await asyncio.Event().wait()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
 
+if __name__ == '__main__':
+    import asyncio
+    asyncio.run(main())
 if __name__ == '__main__':
     main()
