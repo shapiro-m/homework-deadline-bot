@@ -1,14 +1,15 @@
 import os
 import logging
 import pickle
-import json
+import asyncio
 from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes, ConversationHandler
+from collections import defaultdict
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.triggers.cron import CronTrigger
-import random
+from aiohttp import web
 
 # Настройка логирования
 logging.basicConfig(
@@ -17,10 +18,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Константы для ConversationHandler
-(SUBJECT, DESCRIPTION, DEADLINE, PRIORITY, 
- EDIT_CHOICE, EDIT_FIELD, EDIT_VALUE,
- NOTES, REMINDER_TIME) = range(9)
+# Константы для шагов добавления задания
+(SUBJECT, DESCRIPTION, DEADLINE, PRIORITY) = range(4)
 
 # Хранилище данных
 homeworks = []
@@ -40,20 +39,14 @@ class Homework:
         self.created_at = datetime.now()
         self.completed = False
         self.completed_at = None
-        self.notes = []
         self.reminder_sent = False
-        self.tags = []
 
 class UserSettings:
     def __init__(self, user_id):
         self.user_id = user_id
-        self.timezone = "Europe/Moscow"
         self.reminder_24h = True
         self.reminder_1h = True
-        self.reminder_custom = []
         self.notifications = True
-        self.theme = "default"
-        self.language = "ru"
 
 # Сохранение и загрузка данных
 def save_data():
@@ -79,28 +72,26 @@ def load_data():
             user_settings = data.get('user_settings', {})
             user_stats = data.get('user_stats', {})
             notes = data.get('notes', {})
-        logger.info(f"Загружено: {len(homeworks)} заданий, {len(user_settings)} настроек")
+        logger.info(f"Загружено: {len(homeworks)} заданий")
     except FileNotFoundError:
         logger.info("Файл данных не найден, создаем новый")
     except Exception as e:
         logger.error(f"Ошибка загрузки: {e}")
 
-# Определение приоритета
+# Вспомогательные функции
 def get_priority_emoji(priority):
-    return {
-        'high': '🔴',
-        'normal': '🟡',
-        'low': '🟢'
-    }.get(priority, '🟡')
+    return {'high': '🔴', 'normal': '🟡', 'low': '🟢'}.get(priority, '🟡')
 
 def get_priority_text(priority):
-    return {
-        'high': 'Высокий',
-        'normal': 'Обычный',
-        'low': 'Низкий'
-    }.get(priority, 'Обычный')
+    return {'high': 'Высокий', 'normal': 'Обычный', 'low': 'Низкий'}.get(priority, 'Обычный')
 
-# Создание главного меню
+def find_homework_by_id(hw_id):
+    for hw in homeworks:
+        if hw.id == hw_id:
+            return hw
+    return None
+
+# Создание клавиатур
 def get_main_menu():
     keyboard = [
         [
@@ -122,7 +113,6 @@ def get_main_menu():
     ]
     return InlineKeyboardMarkup(keyboard)
 
-# Создание клавиатуры для приоритета
 def get_priority_keyboard():
     keyboard = [
         [
@@ -135,14 +125,12 @@ def get_priority_keyboard():
     ]
     return InlineKeyboardMarkup(keyboard)
 
-# Создание клавиатуры настроек
 def get_settings_keyboard(user_id):
     settings = user_settings.get(user_id, UserSettings(user_id))
-    
     keyboard = [
         [
             InlineKeyboardButton(
-                f"⏰ Напоминания: {'✅' if settings.notifications else '❌'}", 
+                f"⏰ Уведомления: {'✅' if settings.notifications else '❌'}", 
                 callback_data="toggle_notifications"
             )
         ],
@@ -159,24 +147,22 @@ def get_settings_keyboard(user_id):
             )
         ],
         [
-            InlineKeyboardButton("🌍 Язык: Русский", callback_data="language"),
-            InlineKeyboardButton("🎨 Тема", callback_data="theme")
-        ],
-        [
             InlineKeyboardButton("◀️ Назад", callback_data="back_to_main")
         ]
     ]
     return InlineKeyboardMarkup(keyboard)
 
+# Health check для UptimeRobot
+async def health_check(request):
+    return web.Response(text="OK", status=200)
+
 # Обработка команды start
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     
-    # Инициализация настроек пользователя
     if user_id not in user_settings:
         user_settings[user_id] = UserSettings(user_id)
     
-    # Инициализация статистики
     if user_id not in user_stats:
         user_stats[user_id] = {
             'total_created': 0,
@@ -217,7 +203,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
     
-    # Главное меню
     if data == "back_to_main":
         await query.edit_message_text(
             "📚 *Главное меню*\nВыбери действие:",
@@ -225,33 +210,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_main_menu()
         )
     
-    # Добавление задания
     elif data == "add_hw":
         context.user_data['adding_hw'] = True
         context.user_data['hw_step'] = SUBJECT
         await query.edit_message_text(
-            "📝 *Новое задание*\n\n"
-            "Шаг 1/4: Введи название предмета:",
+            "📝 *Новое задание*\n\nШаг 1/4: Введи название предмета:",
             parse_mode='Markdown'
         )
     
-    # Список заданий
     elif data == "list_hw":
         await show_homeworks_list(query, user_id)
     
-    # Просмотр выполненным
     elif data == "completed_hw":
         await show_completed_homeworks(query, user_id)
     
-    # Статистика
     elif data == "stats":
         await show_stats(query, user_id)
     
-    # Достижения
     elif data == "achievements":
         await show_achievements(query, user_id)
     
-    # Настройки
     elif data == "settings":
         await query.edit_message_text(
             "⚙️ *Настройки*\nВыбери параметр:",
@@ -259,7 +237,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_settings_keyboard(user_id)
         )
     
-    # Переключение уведомлений
     elif data == "toggle_notifications":
         settings = user_settings.get(user_id, UserSettings(user_id))
         settings.notifications = not settings.notifications
@@ -271,7 +248,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_settings_keyboard(user_id)
         )
     
-    # Переключение напоминания за 24ч
     elif data == "toggle_24h":
         settings = user_settings.get(user_id, UserSettings(user_id))
         settings.reminder_24h = not settings.reminder_24h
@@ -283,7 +259,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_settings_keyboard(user_id)
         )
     
-    # Переключение напоминания за 1ч
     elif data == "toggle_1h":
         settings = user_settings.get(user_id, UserSettings(user_id))
         settings.reminder_1h = not settings.reminder_1h
@@ -295,36 +270,29 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_settings_keyboard(user_id)
         )
     
-    # Заметки
     elif data == "notes_menu":
         await show_notes_menu(query, user_id)
     
-    # Поиск
     elif data == "search":
         context.user_data['searching'] = True
         await query.edit_message_text(
-            "🔍 *Поиск заданий*\n\n"
-            "Введи ключевое слово для поиска:",
+            "🔍 *Поиск заданий*\n\nВведи ключевое слово для поиска:",
             parse_mode='Markdown'
         )
     
-    # Календарь
     elif data == "calendar":
         await show_calendar(query, user_id)
     
-    # Обработка приоритетов
     elif data.startswith("priority_"):
         priority = data.split("_")[1]
         context.user_data['priority'] = priority
         context.user_data['hw_step'] = DEADLINE
         await query.edit_message_text(
-            f"📅 *Шаг 3/4*\n\n"
-            f"Приоритет: {get_priority_emoji(priority)} {get_priority_text(priority)}\n\n"
+            f"📅 *Шаг 4/4*\n\nПриоритет: {get_priority_emoji(priority)} {get_priority_text(priority)}\n\n"
             f"Введи дату дедлайна (ДД.ММ.ГГГГ):",
             parse_mode='Markdown'
         )
     
-    # Обработка удаления
     elif data.startswith("delete_"):
         hw_id = int(data.split("_")[1])
         hw = find_homework_by_id(hw_id)
@@ -332,13 +300,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             homeworks.remove(hw)
             save_data()
             await query.edit_message_text(
-                f"✅ *Задание удалено:*\n"
-                f"📚 {hw.subject}: {hw.description}",
+                f"✅ *Задание удалено:*\n📚 {hw.subject}: {hw.description}",
                 parse_mode='Markdown',
                 reply_markup=get_main_menu()
             )
     
-    # Обработка выполнения
     elif data.startswith("complete_"):
         hw_id = int(data.split("_")[1])
         hw = find_homework_by_id(hw_id)
@@ -346,18 +312,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             hw.completed = True
             hw.completed_at = datetime.now()
             
-            # Обновление статистики
             stats = user_stats.get(user_id, {})
             stats['total_completed'] = stats.get('total_completed', 0) + 1
             stats['points'] = stats.get('points', 0) + 10
             
-            # Обновление стрика
             today = datetime.now().date()
             if stats.get('last_completed_date') != today:
                 stats['streak'] = stats.get('streak', 0) + 1
                 stats['last_completed_date'] = today
             
-            # Проверка уровня
             points = stats['points']
             stats['level'] = points // 100 + 1
             
@@ -380,14 +343,12 @@ async def show_homeworks_list(query, user_id):
     
     if not user_homeworks:
         await query.edit_message_text(
-            "📭 *Нет активных заданий!*\n\n"
-            "Создай новое задание!",
+            "📭 *Нет активных заданий!*\n\nСоздай новое задание!",
             parse_mode='Markdown',
             reply_markup=get_main_menu()
         )
         return
     
-    # Сортировка по дате
     user_homeworks.sort(key=lambda x: x.due_date)
     
     text = "📚 *Активные задания:*\n\n"
@@ -396,7 +357,6 @@ async def show_homeworks_list(query, user_id):
     for hw in user_homeworks:
         days_left = (hw.due_date - datetime.now()).days
         
-        # Индикатор срочности
         if days_left < 0:
             urgency = "🔴 ПРОСРОЧЕНО!"
         elif days_left == 0:
@@ -425,15 +385,32 @@ async def show_homeworks_list(query, user_id):
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
+# Показать выполненные задания
+async def show_completed_homeworks(query, user_id):
+    completed = [hw for hw in homeworks if hw.chat_id == query.message.chat_id and hw.completed]
+    
+    if not completed:
+        await query.edit_message_text(
+            "📭 *Нет выполненных заданий!*",
+            parse_mode='Markdown',
+            reply_markup=get_main_menu()
+        )
+        return
+    
+    text = "✅ *Выполненные задания:*\n\n"
+    for hw in completed:
+        text += f"✓ {hw.subject}: {hw.description}\n"
+        text += f"📅 {hw.due_date.strftime('%d.%m.%Y')}\n\n"
+    
+    await query.edit_message_text(
+        text,
+        parse_mode='Markdown',
+        reply_markup=get_main_menu()
+    )
+
 # Показать статистику
 async def show_stats(query, user_id):
-    stats = user_stats.get(user_id, {
-        'total_created': 0,
-        'total_completed': 0,
-        'streak': 0,
-        'points': 0,
-        'level': 1
-    })
+    stats = user_stats.get(user_id, {})
     
     total = len([hw for hw in homeworks if hw.chat_id == query.message.chat_id])
     completed = len([hw for hw in homeworks if hw.chat_id == query.message.chat_id and hw.completed])
@@ -441,6 +418,9 @@ async def show_stats(query, user_id):
     overdue = len([hw for hw in homeworks if hw.chat_id == query.message.chat_id and not hw.completed and hw.due_date < datetime.now()])
     
     completion_rate = (completed / total * 100) if total > 0 else 0
+    points = stats.get('points', 0)
+    level = stats.get('level', 1)
+    streak = stats.get('streak', 0)
     
     text = f"""
 📊 *Статистика*
@@ -453,13 +433,13 @@ async def show_stats(query, user_id):
 📈 Процент выполнения: {completion_rate:.1f}%
 
 *Достижения:*
-⭐ Очки: {stats.get('points', 0)}
-🏆 Уровень: {stats.get('level', 1)}
-🔥 Серия: {stats.get('streak', 0)} дней
+⭐ Очки: {points}
+🏆 Уровень: {level}
+🔥 Серия: {streak} дней
 
 *Прогресс уровня:*
-{'█' * (stats.get('points', 0) % 100 // 10)}{'░' * (10 - stats.get('points', 0) % 100 // 10)}
-{stats.get('points', 0) % 100}/100 до следующего уровня
+{'█' * (points % 100 // 10)}{'░' * (10 - points % 100 // 10)}
+{points % 100}/100 до следующего уровня
     """
     
     keyboard = [
@@ -479,7 +459,7 @@ async def show_achievements(query, user_id):
     completed = stats.get('total_completed', 0)
     
     achievements = [
-        ("🌱 Новичок", "Создай первое задание", completed >= 0),
+        ("🌱 Новичок", "Создай первое задание", True),
         ("📝 Ученик", "Выполни 5 заданий", completed >= 5),
         ("🎯 Целеустремленный", "Выполни 10 заданий", completed >= 10),
         ("💪 Трудяга", "Выполни 25 заданий", completed >= 25),
@@ -504,13 +484,10 @@ async def show_achievements(query, user_id):
 async def show_calendar(query, user_id):
     user_homeworks = [hw for hw in homeworks if hw.chat_id == query.message.chat_id and not hw.completed]
     
-    # Группировка по датам
-    from collections import defaultdict
     by_date = defaultdict(list)
     for hw in user_homeworks:
         by_date[hw.due_date.date()].append(hw)
     
-    # Сортировка дат
     dates = sorted(by_date.keys())
     
     if not dates:
@@ -523,12 +500,13 @@ async def show_calendar(query, user_id):
     
     text = "📅 *Календарь дедлайнов*\n\n"
     
-    # Ближайшие 7 дней
     today = datetime.now().date()
+    days_of_week = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
+    
     for i in range(7):
         date = today + timedelta(days=i)
         if date in by_date:
-            text += f"*{date.strftime('%d.%m.%Y')}* ({['Пн','Вт','Ср','Чт','Пт','Сб','Вс'][date.weekday()]}):\n"
+            text += f"*{date.strftime('%d.%m.%Y')}* ({days_of_week[date.weekday()]}):\n"
             for hw in by_date[date]:
                 text += f"  {get_priority_emoji(hw.priority)} {hw.subject}\n"
             text += "\n"
@@ -544,12 +522,10 @@ async def show_notes_menu(query, user_id):
     user_notes = notes.get(user_id, [])
     
     if not user_notes:
+        context.user_data['adding_note'] = True
         await query.edit_message_text(
-            "📝 *Заметки*\n\n"
-            "У тебя пока нет заметок.\n"
-            "Напиши заметку в следующем сообщении:",
-            parse_mode='Markdown',
-            reply_markup=get_main_menu()
+            "📝 *Заметки*\n\nУ тебя пока нет заметок.\nНапиши заметку в следующем сообщении:",
+            parse_mode='Markdown'
         )
         return
     
@@ -568,7 +544,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     text = update.message.text
     
-    # Обработка добавления задания
     if 'adding_hw' in context.user_data:
         step = context.user_data.get('hw_step', SUBJECT)
         
@@ -598,20 +573,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 homeworks.append(hw)
                 
-                # Обновление статистики
                 stats = user_stats.get(user_id, {})
                 stats['total_created'] = stats.get('total_created', 0) + 1
                 user_stats[user_id] = stats
                 
                 save_data()
                 
-                # Очистка данных
-                del context.user_data['adding_hw']
-                del context.user_data['hw_step']
-                del context.user_data['hw_subject']
-                del context.user_data['hw_description']
-                if 'priority' in context.user_data:
-                    del context.user_data['priority']
+                for key in ['adding_hw', 'hw_step', 'hw_subject', 'hw_description', 'priority']:
+                    if key in context.user_data:
+                        del context.user_data[key]
                 
                 await update.message.reply_text(
                     f"✅ *Задание добавлено!*\n\n"
@@ -625,9 +595,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             except ValueError:
                 await update.message.reply_text("❌ Неверный формат даты! Попробуй еще раз (ДД.ММ.ГГГГ):")
     
-    # Обработка поиска
     elif 'searching' in context.user_data:
-        search_results = [hw for hw in homeworks if hw.chat_id == update.effective_chat.id and text.lower() in hw.subject.lower() or text.lower() in hw.description.lower()]
+        search_results = [hw for hw in homeworks if hw.chat_id == update.effective_chat.id and 
+                         (text.lower() in hw.subject.lower() or text.lower() in hw.description.lower())]
         
         if search_results:
             result_text = f"🔍 *Результаты поиска для '{text}':*\n\n"
@@ -645,7 +615,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=get_main_menu()
         )
     
-    # Обработка заметок
     elif 'adding_note' in context.user_data:
         user_notes = notes.get(user_id, [])
         user_notes.append(text)
@@ -675,13 +644,11 @@ async def check_deadlines(app):
         
         time_left = hw.due_date - now
         
-        # Проверка настроек пользователя
         settings = user_settings.get(hw.user_id, UserSettings(hw.user_id))
         
         if not settings.notifications:
             continue
         
-        # Напоминание за 24 часа
         if settings.reminder_24h and timedelta(hours=23) <= time_left < timedelta(hours=24):
             keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{hw.id}")]
@@ -698,7 +665,6 @@ async def check_deadlines(app):
             )
             hw.reminder_sent = True
         
-        # Напоминание за 1 час
         elif settings.reminder_1h and timedelta(0) <= time_left < timedelta(hours=1) and not hw.reminder_sent:
             keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{hw.id}")]
@@ -714,13 +680,7 @@ async def check_deadlines(app):
             )
             hw.reminder_sent = True
 
-# Функция поиска задания
-def find_homework_by_id(hw_id):
-    for hw in homeworks:
-        if hw.id == hw_id:
-            return hw
-    return None
-
+# Основная функция
 async def main():
     # Загрузка данных
     load_data()
@@ -736,7 +696,6 @@ async def main():
     # Добавление обработчиков
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", start))
-    app.add_handler(CommandHandler("stats", lambda u, c: show_stats(u.callback_query, u.effective_user.id) if u.callback_query else None))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     
@@ -753,7 +712,7 @@ async def main():
         replace_existing=True
     )
     
-    # Ежедневная очистка в 3:00
+    # Ежедневное сохранение в 3:00
     scheduler.add_job(
         save_data,
         trigger=CronTrigger(hour=3, minute=0),
@@ -764,7 +723,19 @@ async def main():
     
     scheduler.start()
     
-    logger.info("Бот запущен!")
+    # Создаем веб-сервер для health check
+    web_app = web.Application()
+    web_app.router.add_get('/health', health_check)
+    web_app.router.add_get('/', health_check)
+    
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    
+    port = int(os.getenv('PORT', 8000))
+    site = web.TCPSite(runner, '0.0.0.0', port)
+    await site.start()
+    
+    logger.info(f"Бот запущен! Health check на порту {port}")
     
     # Запускаем бота
     await app.initialize()
@@ -780,26 +751,7 @@ async def main():
         await app.updater.stop()
         await app.stop()
         await app.shutdown()
+        await runner.cleanup()
 
 if __name__ == '__main__':
-    import asyncio
     asyncio.run(main())
-if __name__ == '__main__':
-    main()
-    from flask import Flask
-import threading
-
-app = Flask(__name__)
-
-@app.route('/')
-@app.route('/health')
-def health():
-    return "OK", 200
-
-def run_web():
-    app.run(host='0.0.0.0', port=10000)
-
-# Запускаем веб-сервер в отдельном потоке
-if __name__ == "__main__":
-    threading.Thread(target=run_web, daemon=True).start()
-    # Дальше идёт ваш обычный код бота (bot.polling() и т.д.)
