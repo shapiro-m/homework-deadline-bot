@@ -786,3 +786,20 @@ if __name__ == '__main__':
     asyncio.run(main())
 if __name__ == '__main__':
     main()
+    from flask import Flask
+import threading
+
+app = Flask(__name__)
+
+@app.route('/')
+@app.route('/health')
+def health():
+    return "OK", 200
+
+def run_web():
+    app.run(host='0.0.0.0', port=10000)
+
+# Запускаем веб-сервер в отдельном потоке
+if __name__ == "__main__":
+    threading.Thread(target=run_web, daemon=True).start()
+    # Дальше идёт ваш обычный код бота (bot.polling() и т.д.)
