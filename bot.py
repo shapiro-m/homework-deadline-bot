@@ -4,7 +4,9 @@ import pickle
 import asyncio
 from datetime import datetime, timedelta
 from collections import defaultdict
+from uuid import uuid4
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -29,7 +31,7 @@ notes = {}
 
 class Homework:
     def __init__(self, subject, description, due_date, chat_id, user_id, priority="normal"):
-        self.id = len(homeworks) + 1
+        self.id = uuid4().hex
         self.subject = subject
         self.description = description
         self.due_date = due_date
@@ -39,7 +41,8 @@ class Homework:
         self.created_at = datetime.now()
         self.completed = False
         self.completed_at = None
-        self.reminder_sent = False
+        self.reminder_24h_sent = False
+        self.reminder_1h_sent = False
 
 class UserSettings:
     def __init__(self, user_id):
@@ -57,8 +60,9 @@ def save_data():
         'notes': notes
     }
     try:
-        with open('bot_data.pkl', 'wb') as f:
+        with open('bot_data.pkl.tmp', 'wb') as f:
             pickle.dump(data, f)
+        os.replace('bot_data.pkl.tmp', 'bot_data.pkl')
         logger.info("Данные сохранены")
     except Exception as e:
         logger.error(f"Ошибка сохранения: {e}")
@@ -72,6 +76,17 @@ def load_data():
             user_settings = data.get('user_settings', {})
             user_stats = data.get('user_stats', {})
             notes = data.get('notes', {})
+        migrated = False
+        for hw in homeworks:
+            if isinstance(hw.id, int):
+                hw.id = uuid4().hex
+                hw.due_date = hw.due_date.replace(hour=23, minute=59)
+                hw.reminder_24h_sent = hw.reminder_sent
+                hw.reminder_1h_sent = False
+                del hw.reminder_sent
+                migrated = True
+        if migrated:
+            save_data()
         logger.info(f"Загружено: {len(homeworks)} заданий")
     except FileNotFoundError:
         logger.info("Файл данных не найден, создаем новый")
@@ -85,9 +100,9 @@ def get_priority_emoji(priority):
 def get_priority_text(priority):
     return {'high': 'Высокий', 'normal': 'Обычный', 'low': 'Низкий'}.get(priority, 'Обычный')
 
-def find_homework_by_id(hw_id):
+def find_homework_by_id(hw_id, user_id, chat_id):
     for hw in homeworks:
-        if hw.id == hw_id:
+        if hw.id == hw_id and hw.user_id == user_id and hw.chat_id == chat_id:
             return hw
     return None
 
@@ -294,8 +309,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     
     elif data.startswith("delete_"):
-        hw_id = int(data.split("_")[1])
-        hw = find_homework_by_id(hw_id)
+        hw_id = data.split("_", 1)[1]
+        hw = find_homework_by_id(hw_id, user_id, query.message.chat_id)
         if hw:
             homeworks.remove(hw)
             save_data()
@@ -306,9 +321,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
     
     elif data.startswith("complete_"):
-        hw_id = int(data.split("_")[1])
-        hw = find_homework_by_id(hw_id)
-        if hw:
+        hw_id = data.split("_", 1)[1]
+        hw = find_homework_by_id(hw_id, user_id, query.message.chat_id)
+        if hw and not hw.completed:
             hw.completed = True
             hw.completed_at = datetime.now()
             
@@ -355,9 +370,10 @@ async def show_homeworks_list(query, user_id):
     keyboard = []
     
     for hw in user_homeworks:
-        days_left = (hw.due_date - datetime.now()).days
-        
-        if days_left < 0:
+        now = datetime.now()
+        days_left = (hw.due_date.date() - now.date()).days
+
+        if hw.due_date < now:
             urgency = "🔴 ПРОСРОЧЕНО!"
         elif days_left == 0:
             urgency = "🟠 Сегодня!"
@@ -562,7 +578,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         elif step == DEADLINE:
             try:
-                due_date = datetime.strptime(text, "%d.%m.%Y")
+                due_date = datetime.strptime(text, "%d.%m.%Y").replace(hour=23, minute=59)
                 hw = Homework(
                     subject=context.user_data['hw_subject'],
                     description=context.user_data['hw_description'],
@@ -649,36 +665,40 @@ async def check_deadlines(app):
         if not settings.notifications:
             continue
         
-        if settings.reminder_24h and timedelta(hours=23) <= time_left < timedelta(hours=24):
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{hw.id}")]
-            ])
-            
+        if (settings.reminder_24h and not hw.reminder_24h_sent
+                and timedelta(hours=1) <= time_left <= timedelta(hours=24)):
+            notice = "⚠️ До дедлайна меньше суток!"
+            reminder_flag = "reminder_24h_sent"
+        elif (settings.reminder_1h and not hw.reminder_1h_sent
+                and timedelta(0) <= time_left < timedelta(hours=1)):
+            minutes = int(time_left.total_seconds() / 60)
+            notice = f"🔔 СРОЧНО! Дедлайн через {minutes} минут!"
+            reminder_flag = "reminder_1h_sent"
+        else:
+            continue
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{hw.id}")]
+        ])
+        try:
             await app.bot.send_message(
                 chat_id=hw.chat_id,
-                text=f"⚠️ *Завтра дедлайн!*\n\n"
-                     f"{get_priority_emoji(hw.priority)} *{hw.subject}*\n"
-                     f"📝 {hw.description}\n"
-                     f"📅 {hw.due_date.strftime('%d.%m.%Y')}",
-                parse_mode='Markdown',
+                text=f"{notice}\n\n{get_priority_emoji(hw.priority)} {hw.subject}\n"
+                     f"📝 {hw.description}\n📅 {hw.due_date:%d.%m.%Y}",
                 reply_markup=keyboard
             )
-            hw.reminder_sent = True
-        
-        elif settings.reminder_1h and timedelta(0) <= time_left < timedelta(hours=1) and not hw.reminder_sent:
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("✅ Выполнено", callback_data=f"complete_{hw.id}")]
-            ])
-            
-            await app.bot.send_message(
-                chat_id=hw.chat_id,
-                text=f"🔔 *СРОЧНО! Дедлайн через {int(time_left.seconds/60)} минут!*\n\n"
-                     f"{get_priority_emoji(hw.priority)} *{hw.subject}*\n"
-                     f"📝 {hw.description}",
-                parse_mode='Markdown',
-                reply_markup=keyboard
-            )
-            hw.reminder_sent = True
+        except TelegramError:
+            logger.exception("Не удалось отправить напоминание о задании %s", hw.id)
+            continue
+
+        setattr(hw, reminder_flag, True)
+        save_data()
+
+
+# Сохраняем в том же цикле событий, что и обработчики.
+async def save_data_periodically():
+    save_data()
+
 
 # Основная функция
 async def main():
@@ -714,7 +734,7 @@ async def main():
     
     # Ежедневное сохранение в 3:00
     scheduler.add_job(
-        save_data,
+        save_data_periodically,
         trigger=CronTrigger(hour=3, minute=0),
         id='daily_save',
         name='Daily data save',
